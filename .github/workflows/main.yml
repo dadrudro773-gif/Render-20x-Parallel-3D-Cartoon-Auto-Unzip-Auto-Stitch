@@ -1,0 +1,129 @@
+name: Render 20x Parallel 3D Cartoon (Auto-Unzip & Auto-Stitch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_scene:
+        description: 'Optional single scene number (e.g. 01) for fast pre-flight test; leave empty for all 20 scenes'
+        required: false
+        default: ''
+      stitch_only:
+        description: 'Set to true to skip rendering and only stitch already-uploaded scenes'
+        required: false
+        default: 'false'
+
+jobs:
+  render-scenes:
+    if: ${{ github.event.inputs.stitch_only != 'true' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        scene: ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"]
+    steps:
+      - name: Skip non-matching scene in single-scene test mode
+        id: check_run
+        run: |
+          if [ -n "${{ github.event.inputs.test_scene }}" ] && [ "${{ github.event.inputs.test_scene }}" != "${{ matrix.scene }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_run.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip studio_bundle.zip
+        if: steps.check_run.outputs.skip != 'true'
+        run: |
+          if [ -f studio_bundle.zip ]; then
+            unzip -qo studio_bundle.zip
+          fi
+          ls -la scenes/ vo/ engine/ sfx/
+
+      - name: Install system dependencies
+        if: steps.check_run.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg gcc python3-pip unzip
+
+      - name: Install Python dependencies
+        if: steps.check_run.outputs.skip != 'true'
+        run: |
+          python3 -m pip install --break-system-packages --quiet numpy pillow scipy
+
+      - name: Compile C 3D renderer (r3d.so)
+        if: steps.check_run.outputs.skip != 'true'
+        run: |
+          gcc -O3 -shared -fPIC engine/r3d.c -o engine/r3d.so -lm
+
+      - name: QA Check & Render Scene ${{ matrix.scene }} (Visuals + 48kHz BGM/SFX)
+        if: steps.check_run.outputs.skip != 'true'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 scenes/scene_${{ matrix.scene }}.py check
+          python3 scenes/scene_${{ matrix.scene }}.py render
+          ffprobe -v error -show_entries stream=codec_type,width,height,sample_rate,channels -of compact out/scene_${{ matrix.scene }}_final.mp4
+
+      - name: Upload Scene ${{ matrix.scene }} MP4
+        if: steps.check_run.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scene-${{ matrix.scene }}
+          path: out/scene_${{ matrix.scene }}_final.mp4
+          retention-days: 7
+
+  stitch-final:
+    needs: render-scenes
+    if: ${{ always() && github.event.inputs.test_scene == '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip studio_bundle.zip
+        run: |
+          if [ -f studio_bundle.zip ]; then
+            unzip -qo studio_bundle.zip
+          fi
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download all 20 rendered scenes
+        uses: actions/download-artifact@v4
+        with:
+          path: rendered_scenes
+          pattern: scene-*
+          merge-multiple: true
+
+      - name: Stitch & verify final 1080p 48kHz stereo MP4
+        run: |
+          python3 - << 'EOF'
+          import glob, os, subprocess, sys
+          sys.path.insert(0, "engine")
+          from longform_studio import stitch_scenes
+          mp4s = sorted(glob.glob("rendered_scenes/scene_*_final.mp4"))
+          assert len(mp4s) == 20, f"Expected 20 scenes, found {len(mp4s)}: {mp4s}"
+          os.makedirs("final_output", exist_ok=True)
+          out_mp4 = "final_output/eternuement_10_secondes_1080p.mp4"
+          stitch_scenes(mp4s, out_mp4)
+          subprocess.run([
+              "ffprobe", "-v", "error", "-show_entries",
+              "format=duration:stream=codec_type,width,height,sample_rate,channels",
+              "-of", "default=noprint_wrappers=1", out_mp4
+          ], check=True)
+          EOF
+
+      - name: Upload Final 1080p Long-Form MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-longform-video
+          path: final_output/eternuement_10_secondes_1080p.mp4
+          retention-days: 14
+          
